@@ -529,9 +529,9 @@ class AuthMixin:
         """处理"保持登录状态"弹窗"""
         time.sleep(2)
         try:
-            page_text = self.page.html or ""
+            page_text = self.page.run_js("return document.body.innerText") or ""
             # 判断是否在"保持登录"弹窗
-            if "保持" in page_text or "Stay signed in" in page_text or "stay" in page_text.lower() or "KMSI" in page_text:
+            if any(text in page_text.lower() for text in ("保持登录", "保持登入", "stay signed in")):
                 # 新版 Fluent UI
                 btn = self.page.ele('css:button[data-testid="primaryButton"]', timeout=3)
                 if btn:

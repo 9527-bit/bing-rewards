@@ -8,6 +8,26 @@ from bing_rewards.accounts import get_accounts, get_cookie_from_local
 from bing_rewards.browser import BingRewardsBrowser
 from bing_rewards.log import logger
 from bing_rewards.config import REWARDS_SIGNIN_URL
+from urllib.parse import urlsplit
+
+
+def wait_for_manual_login(browser, timeout=300):
+    """保留自动登录停留的页面，等待用户完成额外验证。"""
+    logger.info("自动登录尚未完成，请在当前浏览器中处理验证码、批准或密码错误，最多等待 5 分钟。")
+    deadline = time.monotonic() + timeout
+    synced_rewards = False
+    while time.monotonic() < deadline:
+        if browser._is_rewards_logged_in():
+            return True
+        browser._handle_stay_signed_in()
+        address = urlsplit(browser.page.url or "")
+        # 验证结束可能返回公开介绍页，再同步一次 Rewards 登录。
+        if not synced_rewards and address.hostname == "rewards.bing.com" and address.path in ("/", "/about"):
+            browser.page.get(REWARDS_SIGNIN_URL)
+            synced_rewards = True
+        time.sleep(2)
+    logger.error("等待登录超时，请重新运行登录命令。")
+    return False
 
 def debug_account(account_index=1, use_cookie=True, manual=False):
     accounts = get_accounts()
@@ -42,21 +62,6 @@ def debug_account(account_index=1, use_cookie=True, manual=False):
         page = browser.page
         logger.info(f"Chrome 已成功启动！当前页面: {page.url}")
 
-        if manual:
-            from bing_rewards.accounts import save_cookie_to_local
-            page.get(REWARDS_SIGNIN_URL)
-            logger.info("请在浏览器中完成登录、验证码或批准操作，最多等待 5 分钟。")
-            deadline = time.monotonic() + 300
-            while time.monotonic() < deadline:
-                if browser._is_rewards_logged_in():
-                    new_cookie = browser._get_cookie_string()
-                    if new_cookie and save_cookie_to_local(cookie_key, new_cookie):
-                        logger.success("登录已验证，完整 Cookie 已保存。后续运行将复用此账号的浏览器会话。")
-                    return
-                time.sleep(2)
-            logger.error("等待登录超时，请重新运行手动登录命令。")
-            return
-
         # 1. 测试 Cookie 登录
         if use_cookie:
             saved_cookie = get_cookie_from_local(cookie_key)
@@ -70,8 +75,10 @@ def debug_account(account_index=1, use_cookie=True, manual=False):
                 if cookie_success:
                     from bing_rewards.accounts import save_cookie_to_local
                     new_cookie = browser._get_cookie_string()
-                    if new_cookie:
-                        save_cookie_to_local(cookie_key, new_cookie)
+                    if not new_cookie or not save_cookie_to_local(cookie_key, new_cookie):
+                        logger.error("登录已成功，但 Cookie 缓存保存失败，请检查日志及文件权限。")
+                    if manual:
+                        return
                     logger.info("🎉 Cookie 登录通过，正在验证 Rewards 页面...")
                     points = browser.get_rewards_points(idx)
                     logger.info(f"获取积分结果: {points}")
@@ -98,6 +105,18 @@ def debug_account(account_index=1, use_cookie=True, manual=False):
         logger.info(f"密码登录结果: {'✅ 成功' if login_success else '❌ 失败'}")
         logger.info(f"当前页面 URL: {page.url}")
         logger.info(f"当前页面 Title: {page.title}")
+
+        if manual:
+            if not login_success:
+                login_success = wait_for_manual_login(browser)
+            if login_success:
+                from bing_rewards.accounts import save_cookie_to_local
+                new_cookie = browser._get_cookie_string()
+                if new_cookie and save_cookie_to_local(cookie_key, new_cookie):
+                    logger.success("登录已验证，完整 Cookie 已保存。")
+                else:
+                    logger.error("登录已成功，但 Cookie 缓存保存失败，请检查日志及文件权限。")
+            return
 
         # 诊断当前页面结构
         try:
@@ -140,6 +159,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="检查或手动建立账号登录会话")
     parser.add_argument("account", type=int, nargs="?", default=1)
     parser.add_argument("--no-cookie", action="store_true", help="使用临时浏览器测试密码登录")
-    parser.add_argument("--manual", action="store_true", help="等待手动完成验证码或批准，并保存会话")
+    parser.add_argument("--manual", action="store_true", help="先自动登录，需要额外验证时等待人工处理，并保存会话")
     args = parser.parse_args()
     debug_account(args.account, use_cookie=not args.no_cookie, manual=args.manual)

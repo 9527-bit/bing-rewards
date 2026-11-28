@@ -178,16 +178,99 @@ class LoginTests(unittest.TestCase):
     def test_manual_login_persists_verified_session(self):
         account = {"index": 1, "username": "fixture", "password": "fixture", "cookie_key": "fixture"}
         browser = Mock()
+        browser.login_with_cookie.return_value = False
+        browser.login.return_value = False
+        browser.page.url = "https://login.live.com/verify"
         browser._is_rewards_logged_in.side_effect = [False, True]
         browser._get_cookie_string.return_value = "updated-cookie"
         with patch.object(debug_module, "get_accounts", return_value=[account]), \
+                patch.object(debug_module, "get_cookie_from_local", return_value="cached-cookie"), \
                 patch.object(debug_module, "BingRewardsBrowser", return_value=browser), \
                 patch.object(debug_module.time, "sleep"), \
                 patch.object(accounts, "save_cookie_to_local", return_value=True) as save:
             debug_module.debug_account(1, manual=True)
         save.assert_called_once_with("fixture", "updated-cookie")
-        browser.login.assert_not_called()
+        browser.login_with_cookie.assert_called_once_with("cached-cookie", 1)
+        browser.login.assert_called_once_with("fixture", "fixture", 1)
+        methods = [call[0] for call in browser.mock_calls]
+        self.assertLess(methods.index("login_with_cookie"), methods.index("login"))
+        self.assertLess(methods.index("login"), methods.index("_is_rewards_logged_in"))
+        browser.page.get.assert_not_called()
         browser.cleanup.assert_called_once()
+
+    def test_manual_mode_finishes_after_automatic_login(self):
+        account = {"index": 1, "username": "fixture", "password": "fixture", "cookie_key": "fixture"}
+        for cookie_success in (True, False):
+            with self.subTest(cookie_success=cookie_success):
+                browser = Mock()
+                browser.login_with_cookie.return_value = cookie_success
+                browser.login.return_value = True
+                browser._get_cookie_string.return_value = "updated-cookie"
+                with patch.object(debug_module, "get_accounts", return_value=[account]), \
+                        patch.object(debug_module, "get_cookie_from_local", return_value="cached-cookie"), \
+                        patch.object(debug_module, "BingRewardsBrowser", return_value=browser), \
+                        patch.object(debug_module, "wait_for_manual_login") as wait, \
+                        patch.object(debug_module.time, "sleep"), \
+                        patch.object(accounts, "save_cookie_to_local", return_value=True) as save:
+                    debug_module.debug_account(1, manual=True)
+                if cookie_success:
+                    browser.login.assert_not_called()
+                else:
+                    browser.login.assert_called_once_with("fixture", "fixture", 1)
+                wait.assert_not_called()
+                save.assert_called_once_with("fixture", "updated-cookie")
+                browser.cleanup.assert_called_once()
+
+    def test_no_cookie_manual_mode_starts_with_password(self):
+        account = {"index": 1, "username": "fixture", "password": "fixture", "cookie_key": "fixture"}
+        browser = Mock()
+        browser.login.return_value = True
+        browser._get_cookie_string.return_value = "updated-cookie"
+        with patch.object(debug_module, "get_accounts", return_value=[account]), \
+                patch.object(debug_module, "BingRewardsBrowser", return_value=browser) as create, \
+                patch.object(debug_module, "get_cookie_from_local") as read, \
+                patch.object(debug_module, "wait_for_manual_login") as wait, \
+                patch.object(accounts, "save_cookie_to_local", return_value=True) as save:
+            debug_module.debug_account(1, use_cookie=False, manual=True)
+        create.assert_called_once_with(account_key=None, headless=False)
+        browser.login.assert_called_once_with("fixture", "fixture", 1)
+        browser.login_with_cookie.assert_not_called()
+        read.assert_not_called()
+        wait.assert_not_called()
+        save.assert_called_once_with("fixture", "updated-cookie")
+
+    def test_manual_timeout_does_not_overwrite_cache(self):
+        account = {"index": 1, "username": "fixture", "password": "fixture", "cookie_key": "fixture"}
+        browser = Mock()
+        browser.login.return_value = False
+        browser._is_rewards_logged_in.return_value = False
+        with patch.object(debug_module, "get_accounts", return_value=[account]), \
+                patch.object(debug_module, "BingRewardsBrowser", return_value=browser), \
+                patch.object(debug_module.time, "monotonic", side_effect=[0, 301]), \
+                patch.object(accounts, "save_cookie_to_local") as save:
+            debug_module.debug_account(1, use_cookie=False, manual=True)
+        save.assert_not_called()
+        browser.cleanup.assert_called_once()
+
+    def test_manual_completion_syncs_rewards_once(self):
+        browser = Mock()
+        browser.page.url = "https://rewards.bing.com/about"
+        browser._is_rewards_logged_in.side_effect = [False, False, True]
+        with patch.object(debug_module.time, "sleep"):
+            self.assertTrue(debug_module.wait_for_manual_login(browser))
+        browser.page.get.assert_called_once_with(debug_module.REWARDS_SIGNIN_URL)
+
+    def test_stay_signed_in_requires_visible_prompt(self):
+        browser = AuthMixin()
+        browser.page = Mock()
+        browser.page.html = '<script>"Stay signed in?", "KMSI"</script>'
+        browser.page.run_js.return_value = "输入你的密码"
+        with patch("bing_rewards.auth.time.sleep"):
+            browser._handle_stay_signed_in()
+            browser.page.ele.assert_not_called()
+            browser.page.run_js.return_value = "Stay signed in?"
+            browser._handle_stay_signed_in()
+        browser.page.ele.return_value.click.assert_called_once()
 
 
 class WorkflowTests(unittest.TestCase):
