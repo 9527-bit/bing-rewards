@@ -1,6 +1,7 @@
 # 账号与敏感凭证（严禁上传）
 bing_accounts.json
 bing_cookies.json
+bing_cookies.json.*
 *.json.bak
 *.cookie
 

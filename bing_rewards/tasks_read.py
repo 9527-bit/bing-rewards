@@ -15,6 +15,7 @@ from .config import (
 )
 from .log import logger, LogTag, LogIcon, LogIndent
 from .utils import retry_decorator
+from .accounts import save_cookie_to_local
 
 
 class ReadTasksMixin:
@@ -196,6 +197,8 @@ class ReadTasksMixin:
         resp = requests.post(url, data=data, headers=headers, timeout=15)
         if resp.status_code == 200:
             json_data = resp.json()
+            if json_data.get('refresh_token') and getattr(self, 'account_key', None):
+                save_cookie_to_local(f"{self.account_key}_token", json_data['refresh_token'])
             return {
                 "access_token": json_data.get('access_token'),
                 "refresh_token": json_data.get('refresh_token')

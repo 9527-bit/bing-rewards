@@ -2,14 +2,14 @@
 实时登录调试脚本：启动本机 Chrome 窗口，直观排查登录过程中的 bug
 """
 
-import sys
 import time
-import json
+import argparse
 from bing_rewards.accounts import get_accounts, get_cookie_from_local
 from bing_rewards.browser import BingRewardsBrowser
 from bing_rewards.log import logger
+from bing_rewards.config import REWARDS_SIGNIN_URL
 
-def debug_account(account_index=1, use_cookie=True):
+def debug_account(account_index=1, use_cookie=True, manual=False):
     accounts = get_accounts()
     if not accounts:
         logger.error("未找到账号配置，请检查 bing_accounts.json")
@@ -22,7 +22,8 @@ def debug_account(account_index=1, use_cookie=True):
             account = acc
             break
     if not account:
-        account = accounts[0]
+        logger.error(f"未找到账号 {account_index}")
+        return
 
     idx = account["index"]
     username = account["username"]
@@ -33,22 +34,44 @@ def debug_account(account_index=1, use_cookie=True):
     logger.info(f"🔍 开始调试账号 {idx}: {username} (模式: {'使用Cookie' if use_cookie else '纯密码登录'})")
     logger.info(f"==================================================")
 
-    browser = BingRewardsBrowser()
+    browser = BingRewardsBrowser(
+        account_key=cookie_key if use_cookie else None,
+        headless=False if manual else None,
+    )
     try:
         page = browser.page
         logger.info(f"Chrome 已成功启动！当前页面: {page.url}")
 
+        if manual:
+            from bing_rewards.accounts import save_cookie_to_local
+            page.get(REWARDS_SIGNIN_URL)
+            logger.info("请在浏览器中完成登录、验证码或批准操作，最多等待 5 分钟。")
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if browser._is_rewards_logged_in():
+                    new_cookie = browser._get_cookie_string()
+                    if new_cookie and save_cookie_to_local(cookie_key, new_cookie):
+                        logger.success("登录已验证，完整 Cookie 已保存。后续运行将复用此账号的浏览器会话。")
+                    return
+                time.sleep(2)
+            logger.error("等待登录超时，请重新运行手动登录命令。")
+            return
+
         # 1. 测试 Cookie 登录
         if use_cookie:
             saved_cookie = get_cookie_from_local(cookie_key)
-            if saved_cookie:
-                logger.info("👉 检测到本地 Cookie，尝试进行 Cookie 注入登录...")
+            if saved_cookie or browser._persistent_profile:
+                logger.info("👉 尝试恢复浏览器会话或本地 Cookie...")
                 cookie_success = browser.login_with_cookie(saved_cookie, idx)
                 logger.info(f"Cookie 登录结果: {'✅ 成功' if cookie_success else '❌ 失败'}")
                 logger.info(f"当前页面 URL: {page.url}")
                 logger.info(f"当前页面 Title: {page.title}")
 
                 if cookie_success:
+                    from bing_rewards.accounts import save_cookie_to_local
+                    new_cookie = browser._get_cookie_string()
+                    if new_cookie:
+                        save_cookie_to_local(cookie_key, new_cookie)
                     logger.info("🎉 Cookie 登录通过，正在验证 Rewards 页面...")
                     points = browser.get_rewards_points(idx)
                     logger.info(f"获取积分结果: {points}")
@@ -114,8 +137,9 @@ def debug_account(account_index=1, use_cookie=True):
         logger.info("浏览器已关闭，调试结束。")
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    no_cookie = "--no-cookie" in args
-    clean_args = [a for a in args if not a.startswith("--")]
-    acc_idx = int(clean_args[0]) if clean_args else 1
-    debug_account(acc_idx, use_cookie=not no_cookie)
+    parser = argparse.ArgumentParser(description="检查或手动建立账号登录会话")
+    parser.add_argument("account", type=int, nargs="?", default=1)
+    parser.add_argument("--no-cookie", action="store_true", help="使用临时浏览器测试密码登录")
+    parser.add_argument("--manual", action="store_true", help="等待手动完成验证码或批准，并保存会话")
+    args = parser.parse_args()
+    debug_account(args.account, use_cookie=not args.no_cookie, manual=args.manual)

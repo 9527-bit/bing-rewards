@@ -5,11 +5,11 @@
 ## ✨ 特性
 
 - 🚀 **智能浏览器驱动**：基于 DrissionPage，免 webdriver，支持 Chrome 与 Edge。
-- 🛡️ **反检测与防锁死**：独立 `browser_profile` 存储机制，完全隔离系统默认 Chrome 进程与临时目录冲突。
+- 🛡️ **账号会话隔离**：每个账号使用独立的 `browser_profiles/<账号哈希>/`，保留 Cookie 与浏览器会话数据。
 - 🔄 **自动自愈降级**：优先以桌面窗口模式运行，若处于 Windows Server、锁屏或计划任务（ZTasker）无交互式桌面环境，自动平滑切换至 Headless 无头模式。
 - 👥 **多账号与本地凭证**：
   - 支持多账号轮询切换；
-  - 登录成功后自动将最新 Cookie 持久化至本地，后续直接免密免验证注入登录；
+  - 优先复用账号的浏览器会话，完整保存各登录域的 Cookie，过期后再尝试密码登录；
   - 自动拒绝 Passkey / Windows Hello 弹窗中断。
 - 🔍 **全方位任务覆盖**：
   - PC 端 / 移动端桌面端搜索点数；
@@ -78,6 +78,20 @@ python -m bing_rewards.debug_login 1
 # 调试账号 1（强制纯密码重新登录并刷新 Cookie）
 python -m bing_rewards.debug_login 1 --no-cookie
 ```
+
+### 云电脑首次验证及登录状态保存
+
+在有桌面的云电脑中运行以下命令，在打开的浏览器内完成验证码或批准操作。程序最多等待 5 分钟，验证登录成功后保存会话。
+
+```bash
+python -m bing_rewards.debug_login 1 --manual
+```
+
+后续用 `python run.py` 或 `python run.py --headless` 运行任务。已有 `python bing.py` 计划任务也会转到同一套实现。
+
+更新项目时保留本机的 `browser_profiles/` 和 `bing_cookies.json`，并让计划任务使用相同的系统用户与项目目录。账号缓存兼容原来的 JSON 格式，新写入的 Cookie 包含域、路径、有效期及安全属性。
+
+微软要求验证码或批准时，仍需完成相应验证。本地配置中的密码必须有效，才能在会话失效后使用密码重新登录。
 
 ### 浏览器底层启动诊断
 遇到启动失败或环境异常时，运行以下命令秒级排查：

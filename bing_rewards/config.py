@@ -13,12 +13,13 @@ VERSION = "v1.0.1"  # 20260603
 # URL 常量
 # ===========================
 REWARDS_URL = "https://rewards.bing.com/dashboard"
-REWARDS_SIGNIN_URL = "https://rewards.bing.com/Signin/"
+REWARDS_SIGNIN_URL = "https://rewards.bing.com/auth/login"
 REWARDS_EARN_URL = "https://rewards.bing.com/earn"
 BING_URL = "https://www.bing.com/"
 SEARCH_HOME_WWW_URL = "https://www.bing.com/?form=ML2PCO"
 SEARCH_HOME_CN_URL = "https://cn.bing.com/?form=ML2PCO"
 SEARCH_REQUEST_URL = "https://cn.bing.com/search"
+AUTH_COOKIE_DOMAINS = ("bing.com", "live.com", "microsoft.com", "microsoftonline.com")
 
 # ===========================
 # Bing 账号设置 - 显示语言切换页

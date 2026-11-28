@@ -3,6 +3,7 @@
 """
 
 import functools
+from contextlib import contextmanager
 import time
 import requests
 
@@ -13,6 +14,33 @@ from .log import logger, LogIcon, LogTag
 # ===========================
 import os
 PINZAN_API_URL = os.getenv("PINZAN_API_URL", "")
+
+@contextmanager
+def file_lock(path, blocking=True):
+    """持有跨进程文件锁，进程退出后由系统释放。"""
+    with open(path, "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+            msvcrt.locking(handle.fileno(), mode, 1)
+        else:
+            import fcntl
+            mode = fcntl.LOCK_EX
+            if not blocking:
+                mode |= fcntl.LOCK_NB
+            fcntl.flock(handle.fileno(), mode)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 def get_pinzan_proxy():
     """从品赞 API 动态提取一个代理 IP（需配置环境变量 PINZAN_API_URL）"""

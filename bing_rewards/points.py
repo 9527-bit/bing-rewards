@@ -26,18 +26,18 @@ class PointsMixin:
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             
             # 2. 组装请求头（最关键的是把当前浏览器的 Cookie 塞进去）
+            welcome_url = "https://rewards.bing.com/welcome?rh=C21C0DC9&ref=rafsrchae"
             headers = {
                 "User-Agent": self.page.user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Cookie": self._get_cookie_header()
+                "Cookie": self._get_cookie_header(welcome_url)
             }
             
             if proxy_url and not silent:
                 logger.info(f"{LogIndent.L2}   -> 已提取代理，正在使用 {proxy_url} 预热...")
                 
             # 3. 发送带有代理的后台请求
-            welcome_url = "https://rewards.bing.com/welcome?rh=C21C0DC9&ref=rafsrchae"
             resp = requests.get(welcome_url, headers=headers, proxies=proxies, timeout=15)
             
             if resp.status_code == 200 and not silent:

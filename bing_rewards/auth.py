@@ -5,6 +5,8 @@ AuthMixin：Microsoft 登录流程（密码登录、Cookie 登录、登录验证
 import json
 import time
 import random
+import re
+from urllib.parse import urlsplit
 
 from .config import BING_URL, REWARDS_URL, REWARDS_SIGNIN_URL
 from .log import logger, LogTag, LogIcon, LogIndent
@@ -90,11 +92,7 @@ class AuthMixin:
             time.sleep(1)
             current_url = self.page.url or ""
             # 已经到达 Rewards 页面或 Bing 首页（通过 URL 前缀严格判断，防止 login.live.com 的 redirect_uri 参数误判）
-            is_on_rewards = (
-                current_url.startswith("https://rewards.bing.com")
-                and "Signin" not in current_url
-                and "signin-oidc" not in current_url
-            )
+            is_on_rewards = self._is_rewards_logged_in()
             is_on_bing = (
                 (current_url.startswith("https://www.bing.com") or current_url.startswith("https://cn.bing.com"))
                 and not any(k in current_url for k in ["login.live.com", "microsoftonline.com", "login.microsoft.com", "account.live.com"])
@@ -103,7 +101,7 @@ class AuthMixin:
                 return True
 
             # 快速异常状态检测（如拦截、密码错误、锁定等），及时止损
-            page_text = self.page.html or ""
+            page_text = self.page.run_js("return document.body.innerText") or ""
             if "此密码不是你的" in page_text or "密码不正确" in page_text:
                 logger.error(f"{LogIcon.FAIL} {LogTag.LOGIN} 密码错误：此密码不是该 Microsoft 账户的正确密码，请核对 bing_accounts.json")
                 return False
@@ -148,7 +146,7 @@ class AuthMixin:
                     break
 
                 # 检查是否已处于有效登录状态（直达 rewards 仪表盘，且不在 Signin 触发页）
-                if current_url.startswith("https://rewards.bing.com") and "Signin" not in current_url and "signin-oidc" not in current_url:
+                if self._is_rewards_logged_in():
                     logger.success(f"{LogIcon.SUCCESS} {LogTag.LOGIN} 账号{account_index} 已处于登录状态")
                     return True
 
@@ -165,8 +163,7 @@ class AuthMixin:
 
                 # 严格检测页面中是否确实存在已登录用户的头像/昵称元素（严禁整个 HTML 字符串匹配 "id_p"）
                 if self.page.ele('#id_n', timeout=1) or self.page.ele('a[id*="id_p"]', timeout=1):
-                    logger.success(f"{LogIcon.SUCCESS} {LogTag.LOGIN} 已处于登录状态")
-                    return True
+                    return self._verify_login(account_index)
 
                 current_url = self.page.url or ""
                 if not ("login.live.com" in current_url or "login.microsoftonline.com" in current_url):
@@ -243,18 +240,11 @@ class AuthMixin:
 
             # === 第六步：等待跳转回 Rewards 页面 ===
             if self._wait_for_login_redirect(timeout=30):
-                # 同步访问一次 Rewards 页面以完成 SSO 握手并写入 rewards.bing.com 域 Cookie
-                try:
-                    self.page.get(REWARDS_URL)
-                    time.sleep(3)
-                except Exception:
-                    pass
-                logger.success(f"{LogIcon.SUCCESS} {LogTag.LOGIN} 账号{account_index} 登录成功!")
-                return True
+                return self._verify_login(account_index)
             else:
                 # 只有真正停留在 rewards.bing.com 域且不在授权发起/重定向路径上，才认定为登录成功
                 current_url = self.page.url or ""
-                if current_url.startswith("https://rewards.bing.com") and "Signin" not in current_url and "signin-oidc" not in current_url:
+                if self._is_rewards_logged_in():
                     logger.success(f"{LogIcon.SUCCESS} {LogTag.LOGIN} 账号{account_index} 登录成功!")
                     return True
                 logger.error(f"{LogIcon.FAIL} {LogTag.LOGIN} 登录未成功，当前URL: {current_url}")
@@ -571,45 +561,14 @@ class AuthMixin:
     # Cookie 登录
     # ===========================
     def login_with_cookie(self, cookie_str, account_index=1):
-        """使用已保存的 Cookie 尝试登录"""
-        logger.info(f"{LogIcon.COOKIE} {LogTag.LOGIN} 账号{account_index} 尝试 Cookie 登录...")
+        """优先恢复账号的浏览器会话，必要时导入已有 Cookie。"""
+        logger.info(f"{LogIcon.COOKIE} {LogTag.LOGIN} 账号{account_index} 恢复登录状态...")
         try:
-            cookies = json.loads(cookie_str)
-            if not cookies:
-                logger.warning(f"{LogIcon.WARN} {LogTag.COOKIE} Cookie 为空")
+            if self._persistent_profile and self._verify_login(account_index):
+                logger.success(f"{LogTag.LOGIN} 已复用账号{account_index}的浏览器会话")
+                return True
+            if not cookie_str or not self._inject_cookies(cookie_str):
                 return False
-
-            # 先访问 rewards.bing.com 以设置域
-            self.page.get(BING_URL)
-            time.sleep(10)
-
-            # 注入 Cookie
-            injected = 0
-            for c in cookies:
-                try:
-                    self.page.set.cookies(c)
-                    injected += 1
-                except:
-                    pass
-            logger.info(f"{LogIndent.L2}{LogTag.COOKIE} 已注入 {injected}/{len(cookies)} 个 Cookie")
-
-            # 刷新页面验证
-            self.page.refresh()
-            time.sleep(random.uniform(2, 4))
-
-            login_btn = None
-            try:
-                # 检查页面右上角是否显示登录按钮（id="id_l" 等待时间从2适当调整，增加兼容性）
-                login_btn = self.page.ele('#id_l', timeout=2)
-                if login_btn:
-                    logger.info(f"{LogIndent.L2}{LogTag.LOGIN} 尝试点击右上角登录按钮...")
-                    login_btn.click()
-                    # 按照用户提供的代码增加随机等待
-                    time.sleep(random.uniform(8, 10))
-            except:
-                pass
-
-            # 验证是否登录成功
             return self._verify_login(account_index)
 
         except json.JSONDecodeError:
@@ -619,24 +578,29 @@ class AuthMixin:
             logger.error(f"{LogIcon.FAIL} {LogTag.LOGIN} Cookie 登录异常: {e}")
             return False
 
-    def _verify_login(self, account_index=1):
-        """验证是否已成功登录 Rewards（通过 /dashboard 页面）"""
+    def _is_rewards_logged_in(self):
+        """只读取当前页面，用账号积分数据判断登录状态。"""
         try:
-            self.page.get(REWARDS_URL)
-            time.sleep(10)
-
-            # 如果被重定向到登录页，说明未登录
-            current_url = self.page.url or ""
-            if "login" in current_url.lower() or "signin" in current_url.lower():
-                logger.warning(f"{LogIcon.WARN} {LogTag.LOGIN} 账号{account_index} 未登录")
+            address = urlsplit(self.page.url or "")
+            if address.hostname != "rewards.bing.com" or address.path.lower().startswith(("/auth/", "/signin")):
                 return False
+            page_html = (self.page.html or "").replace('\\"', '"')
+            has_balance = re.search(r'"(?:balance|availablePoints)"\s*:\s*\d+', page_html)
+            return bool(has_balance)
+        except Exception:
+            return False
 
-            page_html = self.page.html or ""
-            # 检查 /dashboard 页面是否包含积分相关数据
-            if '"balance"' in page_html or "availablePoints" in page_html or "仪表板" in page_html or "dashboard" in page_html:
-                logger.success(f"{LogIcon.SUCCESS} {LogTag.LOGIN} 账号{account_index} 登录验证通过")
-                return True
-
+    def _verify_login(self, account_index=1):
+        """检查积分页面，并通过当前登录入口同步微软会话。"""
+        try:
+            for url in (REWARDS_URL, REWARDS_SIGNIN_URL):
+                self.page.get(url)
+                for _ in range(5):
+                    if self._is_rewards_logged_in():
+                        logger.success(f"{LogIcon.SUCCESS} {LogTag.LOGIN} 账号{account_index} 登录验证通过")
+                        return True
+                    time.sleep(1)
+            logger.warning(f"{LogIcon.WARN} {LogTag.LOGIN} 账号{account_index} 尚未完成登录")
             return False
         except Exception as e:
             logger.error(f"{LogIcon.FAIL} {LogTag.LOGIN} 验证异常: {e}")

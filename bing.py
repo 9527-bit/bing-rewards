@@ -4,6 +4,12 @@ new Env("Bing Rewards 自动化(密码登录版)")
 From:yaohuo28507
 """
 
+# 兼容已有计划任务，执行时统一使用模块化实现。
+if __name__ == "__main__":
+    from bing_rewards.main import main
+    main()
+    raise SystemExit
+
 import os
 import json
 import random

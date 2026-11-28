@@ -5,10 +5,16 @@ BrowserCoreMixin：浏览器初始化、清理、Cookie 管理、辅助方法
 import os
 import sys
 import json
+import hashlib
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
 import requests
 
-from .config import VERSION, RE_NEXT_ACTION
+from .config import VERSION, RE_NEXT_ACTION, REWARDS_EARN_URL, AUTH_COOKIE_DOMAINS
 from .log import logger, LogTag, LogIcon, LogIndent, HAS_DISPLAY, Display
+from .utils import file_lock
 
 # 清理 DISPLAY 环境变量（避免干扰虚拟显示器）
 os.environ.pop("DISPLAY", None)
@@ -18,38 +24,30 @@ class BrowserCoreMixin:
     """浏览器核心功能 Mixin：初始化、Cookie 管理、辅助方法、资源清理"""
 
     @staticmethod
-    def _create_chromium_options(headless=False):
+    def _create_chromium_options(headless=False, profile_dir=None):
         """创建独立的 Chromium 配置对象，配置专用独立目录与空闲端口"""
         import socket
         from DrissionPage import ChromiumOptions
 
         co = ChromiumOptions()
 
-        # 端口自适应：首选 9222，若被占用或残留则依次尝试 9223~9225
-        preferred_port = 9222
-        for port_candidate in [9222, 9223, 9224, 9225]:
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.settimeout(0.5)
-                    if s.connect_ex(('127.0.0.1', port_candidate)) != 0:
-                        preferred_port = port_candidate
-                        break
-            except Exception:
-                pass
+        # 每个实例使用系统分配的空闲端口，避免接管已有浏览器。
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            preferred_port = sock.getsockname()[1]
         co.set_address(f'127.0.0.1:{preferred_port}')
 
-        # 独立的数据目录：存放在项目根目录下的 browser_profile，彻底隔离系统默认目录与锁冲突
-        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        profile_dir = os.path.join(root_dir, "browser_profile")
-        os.makedirs(profile_dir, exist_ok=True)
-        co.set_user_data_path(profile_dir)
+        if profile_dir is None:
+            profile_dir = Path(__file__).resolve().parent.parent / "browser_profile"
+        Path(profile_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        co.set_user_data_path(str(profile_dir))
 
         if headless:
             co.headless(True)
         else:
             co.headless(False)
 
-        co.incognito(True)
+        co.incognito(False)
         co.set_argument("--no-sandbox")
         co.set_argument("--disable-gpu")
         co.set_argument("--disable-dev-shm-usage")
@@ -87,10 +85,33 @@ class BrowserCoreMixin:
 
         return co
 
-    def __init__(self):
+    def __init__(self, account_key=None, headless=None):
         self.display = None
         self.browser = None
         self.page = None
+        self.account_key = account_key
+        self._requested_headless = headless
+        self._resources = ExitStack()
+        self._persistent_profile = bool(account_key)
+        if account_key:
+            account_id = hashlib.sha256(account_key.strip().casefold().encode("utf-8")).hexdigest()
+            self.profile_dir = Path(__file__).resolve().parent.parent / "browser_profiles" / account_id
+            self.profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                self._resources.enter_context(file_lock(self.profile_dir / ".session.lock", blocking=False))
+            except OSError as e:
+                self._resources.close()
+                raise RuntimeError("该账号的浏览器正在运行，请等待现有任务结束") from e
+        else:
+            # 未指定账号的调用仍使用独立的临时数据目录。
+            self.profile_dir = Path(self._resources.enter_context(tempfile.TemporaryDirectory(prefix="bing_rewards_")))
+        try:
+            self._start_browser()
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _start_browser(self):
         self._last_rsc_data = ""  # 缓存 /earn 页面 RSC 数据，供 quest 解析复用
         logger.info(f"{LogIcon.START} 启动 Bing Rewards 自动化脚本 (版本: {VERSION})...")
 
@@ -107,31 +128,29 @@ class BrowserCoreMixin:
         from DrissionPage import Chromium
 
         is_headless = os.getenv("HEADLESS", "").lower() in ("1", "true", "yes") or any("headless" in str(arg).lower() for arg in sys.argv)
+        if self._requested_headless is not None:
+            is_headless = self._requested_headless
         if is_headless:
             logger.info(f"{LogTag.SYSTEM} 检测到无头模式参数，启用 Headless...")
 
         try:
-            co = self._create_chromium_options(headless=is_headless)
+            co = self._create_chromium_options(headless=is_headless, profile_dir=self.profile_dir)
             self.browser = Chromium(co)
         except Exception as e:
             # 如果是有界面模式启动失败（如无界面 Windows Server 或计划任务锁屏），自动降级为无头模式自愈
-            if not is_headless:
+            if not is_headless and self._requested_headless is None:
                 logger.warning(f"{LogIcon.WARN} {LogTag.SYSTEM} 界面模式启动异常: {e}")
                 logger.info(f"{LogTag.SYSTEM} 正在自动切换为无头模式 (Headless) 自愈重试...")
                 try:
-                    co_headless = self._create_chromium_options(headless=True)
+                    co_headless = self._create_chromium_options(headless=True, profile_dir=self.profile_dir)
                     self.browser = Chromium(co_headless)
                     logger.success(f"{LogTag.SYSTEM} 无头模式自愈启动成功！")
                 except Exception as e2:
                     logger.error(f"{LogIcon.FAIL} {LogTag.SYSTEM} 浏览器启动彻底失败: {e2}")
-                    if self.display:
-                        self.display.stop()
-                    sys.exit(1)
+                    raise RuntimeError("浏览器启动失败") from e2
             else:
                 logger.error(f"{LogIcon.FAIL} {LogTag.SYSTEM} 浏览器启动失败: {e}")
-                if self.display:
-                    self.display.stop()
-                sys.exit(1)
+                raise RuntimeError("浏览器启动失败") from e
 
         self.page = self.browser.latest_tab
         # 全局注入：拒绝 WebAuthn 硬件密钥请求（同时拦截登录 get 与注册 create），彻底避免 Windows Hello 弹窗
@@ -151,11 +170,6 @@ class BrowserCoreMixin:
             ''')
         except Exception:
             pass
-        except Exception as e:
-            logger.error(f"{LogIcon.FAIL} {LogTag.SYSTEM} 浏览器启动失败: {e}")
-            if self.display:
-                self.display.stop()
-            sys.exit(1)
 
         logger.info(f"{LogTag.SYSTEM} 浏览器启动成功，UA: {self.page.user_agent[:60]}...")
 
@@ -163,28 +177,31 @@ class BrowserCoreMixin:
     # Cookie 管理
     # ===========================
     def _get_cookie_string(self):
-        """从浏览器获取 Cookie 字符串（JSON 格式）"""
+        """导出当前浏览器会话中各登录域的 Cookie 及其属性。"""
         try:
-            browser_cookies = self.page.cookies()
+            try:
+                browser_cookies = self.page.run_cdp("Network.getAllCookies")["cookies"]
+            except Exception:
+                browser_cookies = self.page.cookies(all_domains=True, all_info=True)
             key_cookies = []
+            fields = ("name", "value", "domain", "path", "expires", "secure", "httpOnly", "sameSite")
             for c in browser_cookies:
-                domain = c.get("domain", "")
-                if "bing.com" in domain or "live.com" in domain or "microsoft.com" in domain:
-                    key_cookies.append({
-                        "name": c.get("name"),
-                        "value": c.get("value"),
-                        "domain": domain,
-                        "path": c.get("path", "/")
-                    })
-            return json.dumps(key_cookies)
+                domain = c.get("domain", "").lstrip(".").lower()
+                if any(domain == root or domain.endswith("." + root) for root in AUTH_COOKIE_DOMAINS):
+                    cookie = {key: c[key] for key in fields if key in c}
+                    cookie.setdefault("path", "/")
+                    if cookie.get("expires", 0) <= 0:
+                        cookie.pop("expires", None)
+                    key_cookies.append(cookie)
+            return json.dumps(key_cookies) if key_cookies else None
         except Exception as e:
             logger.error(f"{LogIcon.FAIL} {LogTag.COOKIE} 获取字符串失败: {e}")
             return None
 
-    def _get_cookie_header(self):
-        """从浏览器 Cookie 构建 HTTP 请求用的 Cookie 字符串"""
+    def _get_cookie_header(self, url=REWARDS_EARN_URL):
+        """按请求目标的域和路径获取 Cookie，供后台 HTTP 请求使用。"""
         try:
-            browser_cookies = self.page.cookies()
+            browser_cookies = self.page.run_cdp("Network.getCookies", urls=[url])["cookies"]
             parts = []
             for c in browser_cookies:
                 name = c.get("name")
@@ -199,15 +216,36 @@ class BrowserCoreMixin:
     def _inject_cookies(self, cookie_str):
         """注入 Cookie 到浏览器"""
         try:
-            cookies = json.loads(cookie_str)
-            if not cookies:
+            cookies = json.loads(cookie_str) if isinstance(cookie_str, str) else cookie_str
+            if not isinstance(cookies, list) or not cookies:
                 return False
+            injected = 0
             for c in cookies:
                 try:
-                    self.page.set.cookies(c)
+                    domain = c.get("domain", "").lstrip(".").lower()
+                    if not any(domain == root or domain.endswith("." + root) for root in AUTH_COOKIE_DOMAINS):
+                        continue
+                    cookie = {key: c[key] for key in ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite") if key in c}
+                    cookie.setdefault("path", "/")
+                    expires = float(c.get("expires", -1))
+                    if expires > 0:
+                        if expires <= time.time():
+                            continue
+                        cookie["expires"] = expires
+                    # __Host- Cookie 必须通过所属主机的 HTTPS URL 恢复。
+                    if cookie["name"].startswith("__Host-"):
+                        cookie.pop("domain", None)
+                        cookie.update(url=f"https://{domain}/", path="/", secure=True)
+                    elif cookie["name"].startswith("__Secure-"):
+                        cookie["secure"] = True
+                    response = self.page.run_cdp("Network.setCookie", **cookie)
+                    if response.get("success", True):
+                        injected += 1
                 except Exception as e:
-                    logger.warning(f"{LogIcon.WARN} {LogTag.COOKIE} 注入 [{c.get('name')}] 失败: {e}")
-            return True
+                    # CDP 异常详情可能包含 Cookie 值，只记录异常类型。
+                    logger.warning(f"{LogIcon.WARN} {LogTag.COOKIE} 注入失败: {type(e).__name__}")
+            logger.info(f"{LogTag.COOKIE} 已恢复 {injected}/{len(cookies)} 个 Cookie")
+            return injected > 0
         except Exception as e:
             logger.error(f"{LogIcon.FAIL} {LogTag.COOKIE} 注入异常: {e}")
             return False
@@ -284,10 +322,10 @@ class BrowserCoreMixin:
     # 清理
     # ===========================
     def cleanup(self):
-        """清理资源，强制杀掉所有子进程并清理临时数据，防止后台残留僵尸进程"""
+        """关闭浏览器，保留账号数据，并释放运行锁及临时目录。"""
         try:
             if self.browser:
-                self.browser.quit(timeout=3, force=True, del_data=True)
+                self.browser.quit(timeout=3, force=True, del_data=False)
         except:
             pass
         try:
@@ -295,4 +333,5 @@ class BrowserCoreMixin:
                 self.display.stop()
         except:
             pass
+        self._resources.close()
         logger.info(f"{LogIcon.CLEAN} {LogTag.SYSTEM} 浏览器和虚拟显示器已关闭")

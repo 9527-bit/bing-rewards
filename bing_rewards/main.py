@@ -2,7 +2,6 @@
 主流程编排：process_account（单账号完整流程）、main（多账号循环 + 结果汇总）
 """
 
-import json
 import time
 import random
 
@@ -15,150 +14,57 @@ from .browser import BingRewardsBrowser
 # 主流程
 # ===========================
 def process_account(browser, account):
-    """处理单个账号的完整登录流程"""
+    """恢复单账号会话，执行任务，并及时持久化更新后的凭证。"""
     idx = account["index"]
     username = account["username"]
-    password = account["password"]
     cookie_key = account["cookie_key"]
-    # 派生一个统一的 token_key 用于保存刷新令牌
     token_key = f"{cookie_key}_token"
 
     logger.info(f"{'='*50}")
     logger.info(f"{LogIcon.START} {LogTag.ACCOUNT} 开始处理账号 {idx}: {username[:3]}***{username[-10:]}")
     logger.info(f"{'='*50}")
 
-    # 1. 尝试 Cookie 登录
     saved_cookie = get_cookie_from_local(cookie_key)
-    if saved_cookie:
-        if browser.login_with_cookie(saved_cookie, idx):
-            # Cookie 有效，查询积分
-            result = browser.get_rewards_points(idx)
+    if not browser.login_with_cookie(saved_cookie, idx):
+        logger.info(f"{LogTag.LOGIN} 会话恢复未成功，尝试密码登录")
+        if not browser.login(username, account["password"], idx):
+            logger.error(f"{LogIcon.FAIL} {LogTag.LOGIN} 账号 {idx} 登录失败")
+            logger.info(f"{LogTag.LOGIN} 如需验证码或批准，请运行 python -m bing_rewards.debug_login {idx} --manual")
+            return None
 
-            saved_token = get_cookie_from_local(token_key)
+    # 验证成功后立即保存，后续任务中断也能保留登录会话。
+    new_cookie = browser._get_cookie_string()
+    if new_cookie:
+        save_cookie_to_local(cookie_key, new_cookie)
+
+    try:
+        result = browser.get_rewards_points(idx) or {}
+        saved_token = get_cookie_from_local(token_key)
+        token_data = browser.get_access_token(saved_token) if saved_token else None
+        if not token_data or not token_data.get("access_token"):
+            token_data = browser.get_refresh_token(idx)
+        if token_data and token_data.get("access_token"):
+            saved_token = token_data.get("refresh_token") or saved_token
             if saved_token:
-                logger.info(f"{LogIndent.L2}🔄 [Token] 尝试用本地缓存令牌刷新...")
-                new_token_data = browser.get_access_token(saved_token)
-                if new_token_data and new_token_data.get("refresh_token"):
-                    saved_token = new_token_data["refresh_token"]
-                    save_cookie_to_local(token_key, saved_token)
-                    logger.success(f"{LogIndent.L2}{LogIcon.SUCCESS} [Token] 令牌刷新并缓存成功")
-                else:
-                    logger.warning(f"{LogIndent.L2}{LogIcon.WARN} [Token] 令牌刷新失败，将使用旧令牌尝试")
+                save_cookie_to_local(token_key, saved_token)
+                result["app_sign_in"] = browser.complete_app_sign_in_task(saved_token, idx)
+                saved_token = get_cookie_from_local(token_key) or saved_token
+                result["read_progress"] = browser.complete_read_tasks(saved_token, idx)
+                result["refresh_token"] = get_cookie_from_local(token_key) or saved_token
 
-                app_sign = browser.complete_app_sign_in_task(saved_token, idx)
-                read_progress = browser.complete_read_tasks(saved_token, idx)
-                if result:
-                    result["refresh_token"] = saved_token
-                    result["read_progress"] = read_progress
-                    result["app_sign_in"] = app_sign
-
-            # 搜索任务
-            search_done = browser.complete_search_tasks(idx)
-            if result:
-                result["search_done"] = search_done
-
-            # 视觉搜索打卡
-            visual_done = browser.complete_visual_search_task(idx)
-            if result:
-                result["visual_search_done"] = visual_done
-
-            # latest_cookie = browser._get_cookie_string()
-            # if latest_cookie:
-            #     if result:
-            #         save_cookie_to_local(cookie_key, latest_cookie)
-            #     else:
-            #         logger.warning(f"{LogIcon.WARN} {LogTag.COOKIE} 积分获取异常，跳过 Cookie 缓存")
-
-            browser.complete_dashboard_tasks(idx)
-            browser.complete_earn_page_tasks(idx)
-            claimed_pts = browser.claim_dashboard_rewards(idx)
-            if result:
-                result["claimed_points"] = claimed_pts or 0
-
-            # --- 任务执行完毕，重新获取最新积分以供结果汇总 ---
-            latest_points = browser.get_rewards_points(idx, silent=True)
-            if latest_points and result:
-                result.update(latest_points)
-
-            return result
-
-        logger.warning(f"{LogIcon.WARN} {LogTag.COOKIE} Cookie 已失效，切换到密码登录")
-
-    # 2. 密码登录
-    if browser.login(username, password, idx):
-        # 登录成功，查询积分
-        result = browser.get_rewards_points(idx)
-        # 保存 Cookie 与 Token
-        new_cookie = browser._get_cookie_string()
-        if new_cookie:
-            save_cookie_to_local(cookie_key, new_cookie)
-            logger.info(f"{LogIcon.COOKIE} {LogTag.COOKIE} Cookie 已保存 ({len(json.loads(new_cookie))} 个)")
-
-        # 获取刷新令牌
-        token_result = browser.get_refresh_token(idx)
-        if token_result:
-            save_cookie_to_local(token_key, token_result["refresh_token"])
-            if result:
-                result["refresh_token"] = token_result["refresh_token"]
-
-        # --- 先保存凭证，持久化完成后，再执行额外的阅读任务 ---
-        if token_result:
-            app_sign = browser.complete_app_sign_in_task(token_result["refresh_token"], idx)
-            read_pg = browser.complete_read_tasks(token_result["refresh_token"], idx)
-            if result:
-                result["read_progress"] = read_pg
-                result["app_sign_in"] = app_sign
-        else:
-            saved_token = get_cookie_from_local(token_key)
-            if saved_token:
-                logger.info(f"{LogIndent.L2}🔄 [Token] 尝试用本地缓存令牌刷新...")
-                new_token_data = browser.get_access_token(saved_token)
-                if new_token_data and new_token_data.get("refresh_token"):
-                    saved_token = new_token_data["refresh_token"]
-                    save_cookie_to_local(token_key, saved_token)
-                    logger.success(f"{LogIndent.L2}{LogIcon.SUCCESS} [Token] 令牌刷新并缓存成功")
-                else:
-                    logger.warning(f"{LogIndent.L2}{LogIcon.WARN} [Token] 令牌刷新失败，将使用旧令牌尝试")
-
-                app_sign = browser.complete_app_sign_in_task(saved_token, idx)
-                read_pg = browser.complete_read_tasks(saved_token, idx)
-                if result:
-                    result["refresh_token"] = saved_token
-                    result["read_progress"] = read_pg
-                    result["app_sign_in"] = app_sign
-
-        # 搜索任务
-        search_done = browser.complete_search_tasks(idx)
-        if result:
-            result["search_done"] = search_done
-
-        # 视觉搜索打卡
-        visual_done = browser.complete_visual_search_task(idx)
-        if result:
-            result["visual_search_done"] = visual_done
-
-        latest_cookie = browser._get_cookie_string()
-        if latest_cookie:
-            if result:
-                save_cookie_to_local(cookie_key, latest_cookie)
-            else:
-                logger.warning(f"{LogIcon.WARN} {LogTag.COOKIE} 积分获取异常，跳过后续 Cookie 缓存")
-
+        result["search_done"] = browser.complete_search_tasks(idx)
+        result["visual_search_done"] = browser.complete_visual_search_task(idx)
         browser.complete_dashboard_tasks(idx)
         browser.complete_earn_page_tasks(idx)
-        claimed_pts = browser.claim_dashboard_rewards(idx)
-        if result:
-            result["claimed_points"] = claimed_pts or 0
-
-        # --- 任务执行完毕，重新获取最新积分以供结果汇总 ---
+        result["claimed_points"] = browser.claim_dashboard_rewards(idx) or 0
         latest_points = browser.get_rewards_points(idx, silent=True)
-        if latest_points and result:
+        if latest_points:
             result.update(latest_points)
-
         return result
-    else:
-        logger.error(f"{LogIcon.FAIL} {LogTag.LOGIN} 账号 {idx} 登录失败")
-        return None
+    finally:
+        latest_cookie = browser._get_cookie_string()
+        if latest_cookie:
+            save_cookie_to_local(cookie_key, latest_cookie)
 
 
 def main():
@@ -173,9 +79,9 @@ def main():
     results = []
 
     for account in accounts:
-        # 每个账号独立启动一个浏览器实例，确保完全清空前一账号 Cookie
-        browser = BingRewardsBrowser()
+        browser = None
         try:
+            browser = BingRewardsBrowser(account_key=account["cookie_key"])
             result = process_account(browser, account)
             results.append({
                 "index": account["index"],
@@ -188,9 +94,12 @@ def main():
                 wait_time = random.uniform(5, 10)
                 logger.info(f"{LogTag.SYSTEM} 账号切换，等待 {wait_time:.1f}s...")
                 time.sleep(wait_time)
+        except Exception as e:
+            logger.error(f"{LogIcon.FAIL} {LogTag.ACCOUNT} 账号 {account['index']} 执行中断: {type(e).__name__}: {e}")
+            results.append({"index": account["index"], "username": account["username"], "result": None})
         finally:
-            # 单个账号执完毕后彻底关闭并清理该浏览器实例
-            browser.cleanup()
+            if browser:
+                browser.cleanup()
 
     # 所有账号循环完毕，打印最终总结
     try:
@@ -232,7 +141,7 @@ def main():
                 logger.info(f"{LogIndent.L2}├── 📋 打卡任务: {quests.get('earned','?')}/{quests.get('total','?')} 分 ({quests.get('progress','?')}/{quests.get('max','?')})")
                 logger.info(f"{LogIndent.L2}└── 🎯 继续赚取: {acts.get('earned','?')}/{acts.get('total','?')} ({acts.get('completed','?')}/{acts.get('all','?')})")
             else:
-                logger.error(f"{LogIcon.FAIL} 账号{idx} ({uname}): 登录失败")
+                logger.error(f"{LogIcon.FAIL} 账号{idx} ({uname}): 登录或任务执行失败")
 
     except Exception as e:
         logger.error(f"{LogIcon.FAIL} {LogTag.SYSTEM} 脚本汇总阶段异常: {e}")

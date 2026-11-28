@@ -13,7 +13,7 @@ from .log import logger, LogIcon, LogTag
 class HotWordsManager:
     """热搜词管理器，从多个公开免费 API 获取今日热点作为搜索词以防止风控"""
     def __init__(self):
-        self.hot_words = self._fetch_hot_words()
+        self.hot_words = []
 
     def _fetch_hot_words(self, max_count: int = 40) -> list:
         apis = [
