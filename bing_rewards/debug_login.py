@@ -65,8 +65,8 @@ def debug_account(account_index=1, use_cookie=True, manual=False):
         # 1. 测试 Cookie 登录
         if use_cookie:
             saved_cookie = get_cookie_from_local(cookie_key)
-            if saved_cookie or browser._persistent_profile:
-                logger.info("👉 尝试恢复浏览器会话或本地 Cookie...")
+            if saved_cookie:
+                logger.info("👉 尝试使用本地 Cookie 恢复登录...")
                 cookie_success = browser.login_with_cookie(saved_cookie, idx)
                 logger.info(f"Cookie 登录结果: {'✅ 成功' if cookie_success else '❌ 失败'}")
                 logger.info(f"当前页面 URL: {page.url}")

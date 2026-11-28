@@ -1,6 +1,7 @@
 """会话持久化回归测试，所有账号和 Cookie 均为测试数据。"""
 
 import importlib
+import hashlib
 import json
 import runpy
 import tempfile
@@ -55,6 +56,11 @@ class CookieTests(unittest.TestCase):
         self.assertEqual(calls[1].kwargs["url"], "https://login.live.com/")
         self.assertNotIn("domain", calls[1].kwargs)
         self.assertTrue(calls[1].kwargs["secure"])
+
+    def test_export_failure_does_not_read_default_browser_context(self):
+        self.browser.page.run_cdp.side_effect = RuntimeError("fixture context failure")
+        self.assertIsNone(self.browser._get_cookie_string())
+        self.browser.page.cookies.assert_not_called()
 
     def test_failed_injections_do_not_report_success(self):
         self.browser.page.run_cdp.return_value = {"success": False}
@@ -111,22 +117,39 @@ class ProfileTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
-    def test_profiles_are_isolated_persistent_and_locked(self):
+    def test_private_profiles_are_temporary_and_accounts_are_locked(self):
         first = BrowserCoreMixin("first@example.invalid")
         self.addCleanup(first.cleanup)
         second = BrowserCoreMixin("second@example.invalid")
         self.addCleanup(second.cleanup)
         self.assertNotEqual(first.profile_dir, second.profile_dir)
-        sentinel = first.profile_dir / "fixture-session"
-        sentinel.write_text("saved")
+        self.assertTrue(first.profile_dir.exists())
         with self.assertRaises(RuntimeError):
             BrowserCoreMixin("FIRST@example.invalid")
         first.cleanup()
-        self.assertTrue(sentinel.exists())
+        self.assertFalse(first.profile_dir.exists())
         restored = BrowserCoreMixin("first@example.invalid")
         self.addCleanup(restored.cleanup)
-        self.assertEqual(restored.profile_dir, first.profile_dir)
-        self.assertTrue(sentinel.exists())
+        self.assertNotEqual(restored.profile_dir, first.profile_dir)
+        self.assertTrue(restored.profile_dir.exists())
+
+    def test_previous_profile_data_is_preserved(self):
+        account_key = "first@example.invalid"
+        account_id = hashlib.sha256(account_key.encode()).hexdigest()
+        old_profile = Path(self.temp.name) / "browser_profiles" / account_id
+        old_profile.mkdir(parents=True)
+        sentinel = old_profile / "fixture-session"
+        sentinel.write_text("saved")
+        browser = BrowserCoreMixin(account_key)
+        self.assertNotEqual(browser.profile_dir, old_profile)
+        browser.cleanup()
+        self.assertEqual(sentinel.read_text(), "saved")
+
+    def test_chrome_and_edge_use_private_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = BrowserCoreMixin._create_chromium_options(profile_dir=directory)
+        self.assertIn("--incognito", options.arguments)
+        self.assertIn("--inprivate", options.arguments)
 
     def test_anonymous_browser_remains_temporary(self):
         browser = BrowserCoreMixin()
@@ -167,12 +190,23 @@ class LoginTests(unittest.TestCase):
         browser.page.url = "https://login.live.com/"
         self.assertFalse(browser._is_rewards_logged_in())
 
-    def test_existing_profile_wins_over_stale_cookie(self):
+    def test_private_session_imports_cookie_before_verification(self):
         browser = AuthMixin()
-        browser._persistent_profile = True
-        browser._verify_login = Mock(return_value=True)
+        operations = Mock()
+        browser._verify_login = operations.verify
+        browser._inject_cookies = operations.inject
+        operations.inject.return_value = True
+        operations.verify.return_value = True
+        self.assertTrue(browser.login_with_cookie("cached-cookie"))
+        self.assertEqual([call[0] for call in operations.mock_calls], ["inject", "verify"])
+        operations.inject.assert_called_once_with("cached-cookie")
+
+    def test_private_session_without_cookie_requires_login(self):
+        browser = AuthMixin()
+        browser._verify_login = Mock()
         browser._inject_cookies = Mock()
-        self.assertTrue(browser.login_with_cookie("stale-cookie"))
+        self.assertFalse(browser.login_with_cookie(None))
+        browser._verify_login.assert_not_called()
         browser._inject_cookies.assert_not_called()
 
     def test_manual_login_persists_verified_session(self):

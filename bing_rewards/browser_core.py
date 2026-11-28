@@ -47,7 +47,7 @@ class BrowserCoreMixin:
         else:
             co.headless(False)
 
-        co.incognito(False)
+        co.incognito(True)
         co.set_argument("--no-sandbox")
         co.set_argument("--disable-gpu")
         co.set_argument("--disable-dev-shm-usage")
@@ -92,20 +92,18 @@ class BrowserCoreMixin:
         self.account_key = account_key
         self._requested_headless = headless
         self._resources = ExitStack()
-        self._persistent_profile = bool(account_key)
         if account_key:
             account_id = hashlib.sha256(account_key.strip().casefold().encode("utf-8")).hexdigest()
-            self.profile_dir = Path(__file__).resolve().parent.parent / "browser_profiles" / account_id
-            self.profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_dir = Path(__file__).resolve().parent.parent / "browser_profiles" / account_id
+            lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
-                self._resources.enter_context(file_lock(self.profile_dir / ".session.lock", blocking=False))
+                self._resources.enter_context(file_lock(lock_dir / ".session.lock", blocking=False))
             except OSError as e:
                 self._resources.close()
                 raise RuntimeError("该账号的浏览器正在运行，请等待现有任务结束") from e
-        else:
-            # 未指定账号的调用仍使用独立的临时数据目录。
-            self.profile_dir = Path(self._resources.enter_context(tempfile.TemporaryDirectory(prefix="bing_rewards_")))
         try:
+            # 每次启动使用新的临时目录，登录状态通过账号 Cookie 缓存恢复。
+            self.profile_dir = Path(self._resources.enter_context(tempfile.TemporaryDirectory(prefix="bing_rewards_")))
             self._start_browser()
         except BaseException:
             self.cleanup()
@@ -179,10 +177,8 @@ class BrowserCoreMixin:
     def _get_cookie_string(self):
         """导出当前浏览器会话中各登录域的 Cookie 及其属性。"""
         try:
-            try:
-                browser_cookies = self.page.run_cdp("Network.getAllCookies")["cookies"]
-            except Exception:
-                browser_cookies = self.page.cookies(all_domains=True, all_info=True)
+            # 绑定当前标签页的隐私上下文，避免 Storage 默认上下文读到其他会话。
+            browser_cookies = self.page.run_cdp("Network.getAllCookies")["cookies"]
             key_cookies = []
             fields = ("name", "value", "domain", "path", "expires", "secure", "httpOnly", "sameSite")
             for c in browser_cookies:
@@ -322,7 +318,7 @@ class BrowserCoreMixin:
     # 清理
     # ===========================
     def cleanup(self):
-        """关闭浏览器，保留账号数据，并释放运行锁及临时目录。"""
+        """关闭隐私浏览器，释放运行锁并删除本次创建的临时目录。"""
         try:
             if self.browser:
                 self.browser.quit(timeout=3, force=True, del_data=False)

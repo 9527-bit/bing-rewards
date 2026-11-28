@@ -561,12 +561,9 @@ class AuthMixin:
     # Cookie 登录
     # ===========================
     def login_with_cookie(self, cookie_str, account_index=1):
-        """优先恢复账号的浏览器会话，必要时导入已有 Cookie。"""
+        """将账号 Cookie 导入当前隐私窗口，然后验证登录状态。"""
         logger.info(f"{LogIcon.COOKIE} {LogTag.LOGIN} 账号{account_index} 恢复登录状态...")
         try:
-            if self._persistent_profile and self._verify_login(account_index):
-                logger.success(f"{LogTag.LOGIN} 已复用账号{account_index}的浏览器会话")
-                return True
             if not cookie_str or not self._inject_cookies(cookie_str):
                 return False
             return self._verify_login(account_index)
